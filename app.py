@@ -4555,6 +4555,11 @@ elif page == "🎯  Scorecard":
                 placeholder=f"Ingresa tu {sc_llm} API Key…",
                 key="sc_api_key",
             )
+            if sc_llm == "Gemini":
+                st.caption(
+                    "También puedes correr Gemini con tu suscripción sin API Key usando "
+                    "`python run_scorecard_gemini.py TICKER`."
+                )
     with run_c4:
         if sc_llm == "Cursor":
             sc_model = st.text_input(

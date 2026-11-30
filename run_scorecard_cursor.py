@@ -19,64 +19,32 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from scorecard_cloud import load_dotenv
 
 load_dotenv()
 
-from scorecard_db import (
-    compute_scores,
-    create_run,
-    finalize_run,
-    gcs_download,
-    get_answered_question_ids,
-    get_answers,
-    get_or_create_partial_run,
-    get_sp500_list,
-    init_db,
-    save_answer,
-    set_run_partial,
-)
+from scorecard_db import save_answer
 from scorecard_runner import (
-    all_scored_categories,
-    build_prompt,
+    DEFAULT_STAGGER,
+    DEFAULT_WORKERS,
+    MAX_WORKERS,
+    MIN_WORKERS,
     call_cursor_research_agent,
-    company_info_for_ticker,
-    extract_score,
-    load_questions,
+    clamp_workers,
+    parse_categories as _parse_categories,
+    resolve_workers as _resolve_workers,
+    run_parallel_phase as _shared_run_parallel_phase,
+    run_parallel_scorecard,
 )
 
 LLM_KEY = "cursor"
 
-MIN_WORKERS = 1
-MAX_WORKERS = 10
-DEFAULT_WORKERS = 3
-DEFAULT_STAGGER = 1.0
-
-
-def clamp_workers(n: int) -> int:
-    if n < MIN_WORKERS or n > MAX_WORKERS:
-        raise SystemExit(
-            f"--workers must be between {MIN_WORKERS} and {MAX_WORKERS} (got {n})"
-        )
-    return n
-
 
 def resolve_workers(cli_workers: int | None) -> int:
-    if cli_workers is not None:
-        return clamp_workers(cli_workers)
-    env = os.environ.get("CURSOR_SCORECARD_WORKERS", "").strip()
-    if env:
-        try:
-            return clamp_workers(int(env))
-        except ValueError:
-            raise SystemExit(f"Invalid CURSOR_SCORECARD_WORKERS: {env!r}")
-    return DEFAULT_WORKERS
+    return _resolve_workers(cli_workers, env_var="CURSOR_SCORECARD_WORKERS")
 
 
 def run_parallel_phase(
@@ -103,116 +71,27 @@ def run_parallel_phase(
     save_fn: Callable[..., None] = save_answer,
     progress_ticker_interval: float = 5.0,
 ) -> None:
-    if not questions:
-        return
-
-    running_lock = threading.Lock()
-    running_count = [0]
-    durations_lock = threading.Lock()
-    completed_durations: list[float] = []
-    ticker_stop = threading.Event()
-
-    def _progress_ticker() -> None:
-        while not ticker_stop.is_set():
-            with progress_lock:
-                done = done_counter[0]
-            with running_lock:
-                running = running_count[0]
-            pending = total - done
-            eta_s: float | None = None
-            with durations_lock:
-                if completed_durations and pending > 0:
-                    avg = sum(completed_durations) / len(completed_durations)
-                    eta_s = avg * pending
-            eta_part = f" ETA~{eta_s:.0f}s" if eta_s is not None else ""
-            print(
-                f"[progress] phase={phase_label} running={running} "
-                f"pending={pending} done={done}/{total}{eta_part}",
-                flush=True,
-            )
-            if ticker_stop.wait(progress_ticker_interval):
-                break
-
-    ticker_thread = threading.Thread(target=_progress_ticker, daemon=True)
-    ticker_thread.start()
-
-    def _run_one(q: dict) -> None:
-        qid = q["id"]
-        cat = q.get("categoria", "")
-        if phase_label == "circulo":
-            print(f"START {phase_label} id={qid} (context)", flush=True)
-        else:
-            print(
-                f"START {phase_label} id={qid} category={cat}",
-                flush=True,
-            )
-        with running_lock:
-            running_count[0] += 1
-        t0 = time.monotonic()
-        prompt = build_prompt(q, ticker, prompt_version, co_info)
-        score = None
-        err_msg: str | None = None
-        try:
-            ans = agent_call(
-                prompt, model=model, api_key=api_key, workspace=workspace
-            )
-            if scored:
-                score = extract_score(ans)
-        except Exception as e:
-            err_msg = str(e)
-            ans = f"[Error: {e}]"
-            with errors_lock:
-                errors.append(err_msg)
-        elapsed = time.monotonic() - t0
-        with durations_lock:
-            completed_durations.append(elapsed)
-        with running_lock:
-            running_count[0] -= 1
-        with persist_lock:
-            save_fn(
-                run_id,
-                q["id"],
-                q["categoria"],
-                q["pregunta"],
-                score,
-                ans,
-                prompt_version,
-            )
-        with progress_lock:
-            done_counter[0] += 1
-            d = done_counter[0]
-            if err_msg:
-                print(
-                    f"[{d}/{total}] ERROR {phase_label} id={qid} "
-                    f"after {elapsed:.1f}s: {err_msg}",
-                    flush=True,
-                )
-            elif phase_label == "circulo":
-                print(
-                    f"[{d}/{total}] Context id={qid} done "
-                    f"(elapsed={elapsed:.1f}s)",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[{d}/{total}] {cat} id={qid}: "
-                    f"{q['pregunta'][:60]}… done "
-                    f"(elapsed={elapsed:.1f}s, score={score})",
-                    flush=True,
-                )
-
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = []
-            for i, q in enumerate(questions):
-                if i > 0 and stagger > 0:
-                    time.sleep(stagger)
-                futures.append(pool.submit(_run_one, q))
-            for fut in as_completed(futures):
-                fut.result()
-    finally:
-        ticker_stop.set()
-        ticker_thread.join(timeout=2.0)
+    _shared_run_parallel_phase(
+        questions,
+        phase_label=phase_label,
+        total=total,
+        run_id=run_id,
+        ticker=ticker,
+        prompt_version=prompt_version,
+        co_info=co_info,
+        workers=workers,
+        stagger=stagger,
+        scored=scored,
+        persist_lock=persist_lock,
+        progress_lock=progress_lock,
+        done_counter=done_counter,
+        errors=errors,
+        errors_lock=errors_lock,
+        agent_call=agent_call,
+        agent_kwargs={"model": model, "api_key": api_key, "workspace": workspace},
+        save_fn=save_fn,
+        progress_ticker_interval=progress_ticker_interval,
+    )
 
 
 def run_scorecard(
@@ -227,116 +106,18 @@ def run_scorecard(
     workers: int,
     stagger: float,
 ) -> int:
-    ticker = ticker.upper().strip()
-    prompt_version = prompt_version.lower()
-    if prompt_version not in ("v1", "v2"):
-        raise SystemExit("prompt-version must be v1 or v2")
-
-    workers = clamp_workers(workers)
-    if stagger < 0:
-        raise SystemExit("--stagger must be >= 0")
-
-    gcs_download()
-    init_db()
-
-    questions = load_questions()
-    circulo_qs = [q for q in questions if q["categoria"] == "Circulo de Competencia"]
-    scored_qs = [q for q in questions if q["categoria"] != "Circulo de Competencia"]
-    all_q_ids = {q["id"] for q in questions}
-
-    companies = get_sp500_list()
-    co_info = company_info_for_ticker(ticker, companies)
-
-    is_all_categories = categories is None
-    run_circulo, selected_cats = _parse_categories(
-        "all" if is_all_categories else categories
+    return run_parallel_scorecard(
+        ticker,
+        llm_key=LLM_KEY,
+        model_name=model,
+        prompt_version=prompt_version,
+        categories=categories,
+        fresh=fresh,
+        workers=workers,
+        stagger=stagger,
+        agent_call=call_cursor_research_agent,
+        agent_kwargs={"model": model, "api_key": api_key, "workspace": workspace},
     )
-
-    if fresh:
-        run_id = create_run(ticker, LLM_KEY, prompt_version, model)
-    elif not is_all_categories:
-        run_id, _ = get_or_create_partial_run(ticker, LLM_KEY, prompt_version, model)
-    else:
-        run_id = create_run(ticker, LLM_KEY, prompt_version, model)
-
-    already = get_answered_question_ids(run_id)
-    to_circulo = [q for q in circulo_qs if q["id"] not in already] if run_circulo else []
-    to_scored = [
-        q
-        for q in scored_qs
-        if q["id"] not in already and q["categoria"] in selected_cats
-    ]
-    total = len(to_circulo) + len(to_scored)
-    if total == 0:
-        print("No pending questions for this run.")
-    else:
-        print(
-            f"Run id={run_id} · {ticker} · cursor · {prompt_version} · "
-            f"{total} question(s) · workers={workers} · stagger={stagger}s",
-            flush=True,
-        )
-        done_counter = [0]
-        errors: list[str] = []
-        persist_lock = threading.Lock()
-        progress_lock = threading.Lock()
-        errors_lock = threading.Lock()
-
-        phase_kw = dict(
-            total=total,
-            run_id=run_id,
-            ticker=ticker,
-            prompt_version=prompt_version,
-            co_info=co_info,
-            model=model,
-            api_key=api_key,
-            workspace=workspace,
-            workers=workers,
-            stagger=stagger,
-            persist_lock=persist_lock,
-            progress_lock=progress_lock,
-            done_counter=done_counter,
-            errors=errors,
-            errors_lock=errors_lock,
-        )
-
-        run_parallel_phase(
-            to_circulo,
-            phase_label="circulo",
-            scored=False,
-            **phase_kw,
-        )
-        run_parallel_phase(
-            to_scored,
-            phase_label="scored",
-            scored=True,
-            **phase_kw,
-        )
-
-        if errors:
-            print(f"Completed with {len(errors)} error(s).", file=sys.stderr)
-
-    answered = get_answered_question_ids(run_id)
-    if all_q_ids <= answered:
-        answers = get_answers(run_id)
-        cat_avgs, total_score = compute_scores(answers)
-        finalize_run(run_id, cat_avgs, total_score)
-        print(f"Scorecard complete · total {total_score:.2f} / 10 · run_id={run_id}")
-    else:
-        set_run_partial(run_id)
-        remaining = len(all_q_ids - answered)
-        print(f"Partial run saved · {remaining} question(s) remaining · run_id={run_id}")
-
-    return run_id
-
-
-def _parse_categories(raw: str | None) -> tuple[bool, list[str]]:
-    """Return (run_circulo, scored_category_names)."""
-    if not raw or raw.lower() in ("all", "todas", "*"):
-        return True, all_scored_categories()
-    names = [c.strip() for c in raw.split(",") if c.strip()]
-    run_circulo = any(c.lower().startswith("circulo") for c in names)
-    scored = [c for c in names if not c.lower().startswith("circulo")]
-    return run_circulo, scored
 
 
 def main() -> None:
