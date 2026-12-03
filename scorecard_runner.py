@@ -598,10 +598,10 @@ def run_parallel_scorecard(
 
     if fresh:
         run_id = create_run(ticker, llm_key, prompt_version, model_name)
-    elif not is_all_categories:
-        run_id, _ = get_or_create_partial_run(ticker, llm_key, prompt_version, model_name)
     else:
-        run_id = create_run(ticker, llm_key, prompt_version, model_name)
+        run_id, _ = get_or_create_partial_run(
+            ticker, llm_key, prompt_version, model_name
+        )
 
     already = get_answered_question_ids(run_id)
     to_circulo = [q for q in circulo_qs if q["id"] not in already] if run_circulo else []
